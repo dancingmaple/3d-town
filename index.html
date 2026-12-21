@@ -1,0 +1,871 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>3D 小镇 · Town Simulator</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #0a0e1a;
+    font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; }
+  #c { display: block; width: 100%; height: 100%; cursor: grab; }
+  #c:active { cursor: grabbing; }
+  .panel { position: absolute; color: #e8eef7; background: rgba(10, 16, 28, 0.55);
+    border: 1px solid rgba(255,255,255,0.08); border-radius: 12px;
+    backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
+    padding: 12px 16px; user-select: none; pointer-events: none; }
+  #title { top: 16px; left: 16px; font-size: 20px; font-weight: 700; letter-spacing: 1px; }
+  #title small { display: block; font-size: 11px; font-weight: 400; opacity: 0.65; margin-top: 4px; letter-spacing: 2px; }
+  #panel { top: 16px; right: 16px; font-size: 14px; line-height: 1.9; min-width: 168px; }
+  #panel b { font-weight: 600; }
+  #speed { pointer-events: auto; margin-top: 6px; display: flex; gap: 6px; }
+  #speed button { flex: 1; background: rgba(255,255,255,0.08); color: #e8eef7;
+    border: 1px solid rgba(255,255,255,0.12); border-radius: 6px; padding: 3px 0;
+    cursor: pointer; font-size: 12px; }
+  #speed button.active { background: rgba(120, 170, 255, 0.35); border-color: rgba(140,180,255,0.6); }
+  #hint { bottom: 16px; left: 16px; font-size: 12px; opacity: 0.75; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="title" class="panel">🏘️ 3D 小镇<small>从林到城 · 纯 HTML 单文件</small></div>
+<div id="panel" class="panel">
+  <div id="clock"><b>第 1 天</b></div>
+  <div id="env"></div>
+  <div id="pop"></div>
+  <div id="speed">
+    <button data-s="1" class="active">1×</button>
+    <button data-s="2">2×</button>
+    <button data-s="4">4×</button>
+  </div>
+</div>
+<div id="hint" class="panel">拖拽旋转 · 滚轮缩放</div>
+<script>
+(() => {
+'use strict';
+
+/* ---------- 工具 ---------- */
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const lerp = (a, b, t) => a + (b - a) * t;
+const smoothstep = (a, b, x) => { const t = clamp((x - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); };
+const sub = (a, b) => [a[0]-b[0], a[1]-b[1], a[2]-b[2]];
+const cross = (a, b) => [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]];
+const dot = (a, b) => a[0]*b[0] + a[1]*b[1] + a[2]*b[2];
+const norm = a => { const l = Math.hypot(a[0], a[1], a[2]) || 1; return [a[0]/l, a[1]/l, a[2]/l]; };
+const lerpC = (c1, c2, t) => [lerp(c1[0],c2[0],t), lerp(c1[1],c2[1],t), lerp(c1[2],c2[2],t)];
+const rgb = c => 'rgb(' + (clamp(c[0],0,255)|0) + ',' + (clamp(c[1],0,255)|0) + ',' + (clamp(c[2],0,255)|0) + ')';
+function rng(seed) { return function () {
+  seed |= 0; seed = seed + 0x6D2B79F5 | 0;
+  let t = Math.imul(seed ^ seed >>> 15, 1 | seed);
+  t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+  return ((t ^ t >>> 14) >>> 0) / 4294967296;
+}; }
+const rand = rng(20241221);
+const pick = arr => arr[(rand() * arr.length) | 0];
+
+/* ---------- 画布 ---------- */
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+let W = 1280, H = 720, dpr = 1, focal = 800;
+function resize() {
+  dpr = Math.min(window.devicePixelRatio || 1, 2);
+  W = window.innerWidth; H = window.innerHeight;
+  canvas.width = W * dpr; canvas.height = H * dpr;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  focal = (H / 2) / Math.tan(25 * Math.PI / 180);
+}
+window.addEventListener('resize', resize);
+resize();
+
+/* ---------- 相机 ---------- */
+const cam = { yaw: 0.7, pitch: 0.5, dist: 120, target: [0, 0, 5] };
+let eye = [0, 0, 0], fwd = [0, 0, 1], rgt = [1, 0, 0], upv = [0, 1, 0];
+let dragging = false, lastX = 0, lastY = 0, idle = 10;
+canvas.addEventListener('pointerdown', e => {
+  dragging = true; lastX = e.clientX; lastY = e.clientY;
+  if (canvas.setPointerCapture) canvas.setPointerCapture(e.pointerId);
+});
+window.addEventListener('pointermove', e => {
+  if (!dragging) return;
+  cam.yaw -= (e.clientX - lastX) * 0.005;
+  cam.pitch = clamp(cam.pitch + (e.clientY - lastY) * 0.004, 0.12, 1.35);
+  lastX = e.clientX; lastY = e.clientY; idle = 0;
+});
+window.addEventListener('pointerup', () => { dragging = false; });
+canvas.addEventListener('wheel', e => {
+  e.preventDefault();
+  cam.dist = clamp(cam.dist * (1 + e.deltaY * 0.001), 35, 210);
+}, { passive: false });
+
+function updateCamera(dt) {
+  if (!dragging) { idle += dt; if (idle > 4) cam.yaw += dt * 0.05; }
+  const cp = Math.cos(cam.pitch), sp = Math.sin(cam.pitch);
+  eye = [cam.target[0] + cam.dist * cp * Math.sin(cam.yaw),
+         cam.target[1] + cam.dist * sp,
+         cam.target[2] + cam.dist * cp * Math.cos(cam.yaw)];
+  fwd = norm(sub(cam.target, eye));
+  rgt = norm(cross(fwd, [0, 1, 0]));
+  upv = cross(rgt, fwd);
+}
+
+/* ---------- 几何构建 ---------- */
+const faces = [], dynFaces = [];
+let faceTarget = faces;
+const groups = [], trees = [], lamps = [], chimneys = [], popItems = [];
+let currentTree = null;
+
+function centerOf(p) {
+  let x = 0, y = 0, z = 0;
+  for (const q of p) { x += q[0]; y += q[1]; z += q[2]; }
+  return [x / p.length, y / p.length, z / p.length];
+}
+function mkFace(p, c, n, tag, g, bias) {
+  const f = { p, c, n, tag: tag || null, g: g || null, bias: bias || 0, fc: centerOf(p), tr: null, v: 1, x: 0 };
+  if (currentTree && (tag === 'leaf' || tag === 'branch')) f.tr = currentTree;
+  faceTarget.push(f);
+  return f;
+}
+function quadC(a, b, c, d, color, tag, g, inside, bias) {
+  let n = norm(cross(sub(b, a), sub(c, a)));
+  const fc = centerOf([a, b, c, d]);
+  if (dot(n, sub(fc, inside)) < 0) n = [-n[0], -n[1], -n[2]];
+  return mkFace([a, b, c, d], color, n, tag, g, bias);
+}
+function triC(a, b, c, color, tag, g, inside, bias) {
+  let n = norm(cross(sub(b, a), sub(c, a)));
+  const fc = centerOf([a, b, c]);
+  if (dot(n, sub(fc, inside)) < 0) n = [-n[0], -n[1], -n[2]];
+  return mkFace([a, b, c], color, n, tag, g, bias);
+}
+function box(cx, by, cz, w, h, d, color, tag, g) {
+  const x0 = cx-w/2, x1 = cx+w/2, y0 = by, y1 = by+h, z0 = cz-d/2, z1 = cz+d/2;
+  const inside = [cx, by + h/2, cz];
+  quadC([x0,y0,z1],[x1,y0,z1],[x1,y1,z1],[x0,y1,z1], color, tag, g, inside);
+  quadC([x1,y0,z0],[x0,y0,z0],[x0,y1,z0],[x1,y1,z0], color, tag, g, inside);
+  quadC([x1,y0,z1],[x1,y0,z0],[x1,y1,z0],[x1,y1,z1], color, tag, g, inside);
+  quadC([x0,y0,z0],[x0,y0,z1],[x0,y1,z1],[x0,y1,z0], color, tag, g, inside);
+  quadC([x0,y1,z1],[x1,y1,z1],[x1,y1,z0],[x0,y1,z0], color, tag, g, inside);
+}
+function addGroup(x, y, z, t0, t1) {
+  const g = { x, y, z, s: (t0 === undefined) ? 1 : 0, t0, t1 };
+  groups.push(g);
+  return g;
+}
+function makeXform(x, z, rot) {
+  const cs = Math.cos(rot), sn = Math.sin(rot);
+  return p => [x + p[0]*cs + p[2]*sn, p[1], z - p[0]*sn + p[2]*cs];
+}
+function boxL(T, g, cx, by, cz, w, h, d, color, tag) {
+  const x0 = cx-w/2, x1 = cx+w/2, y0 = by, y1 = by+h, z0 = cz-d/2, z1 = cz+d/2;
+  const inside = T([cx, by + h/2, cz]);
+  quadC(T([x0,y0,z1]),T([x1,y0,z1]),T([x1,y1,z1]),T([x0,y1,z1]), color, tag, g, inside);
+  quadC(T([x1,y0,z0]),T([x0,y0,z0]),T([x0,y1,z0]),T([x1,y1,z0]), color, tag, g, inside);
+  quadC(T([x1,y0,z1]),T([x1,y0,z0]),T([x1,y1,z0]),T([x1,y1,z1]), color, tag, g, inside);
+  quadC(T([x0,y0,z0]),T([x0,y0,z1]),T([x0,y1,z1]),T([x0,y1,z0]), color, tag, g, inside);
+  quadC(T([x0,y1,z1]),T([x1,y1,z1]),T([x1,y1,z0]),T([x0,y1,z0]), color, tag, g, inside);
+}
+
+/* ---------- 地形 ---------- */
+function heightAt(x, z) {
+  const r = Math.hypot(x, z);
+  const flat = smoothstep(68, 88, r);
+  let h = (Math.sin(x*0.08)*Math.cos(z*0.06)*2.2 + Math.sin(x*0.17 + z*0.13)*0.8) * flat;
+  const d = Math.abs(z);
+  if (d < 9) { const t = smoothstep(9, 4, d); h = h*(1-t) - 1.8*t; }
+  return h;
+}
+const GRASS_PALETTE = [[134,185,106],[93,154,78],[154,143,86],[232,238,242]];
+const CROP_PALETTE = [[134,169,74],[106,154,58],[201,162,74],[138,122,90]];
+const SAND_C = [194,178,128], MUD_C = [95,88,70], SNOW_C = [238,242,247];
+
+function buildTerrain() {
+  for (let ix = 0; ix < 30; ix++) for (let iz = 0; iz < 30; iz++) {
+    const x0 = -90 + ix*6, z0 = -90 + iz*6, x1 = x0+6, z1 = z0+6;
+    const p = [[x0,heightAt(x0,z0),z0],[x1,heightAt(x1,z0),z0],[x1,heightAt(x1,z1),z1],[x0,heightAt(x0,z1),z1]];
+    const cx = x0+3, cz = z0+3, h = heightAt(cx, cz);
+    let tag, c;
+    if (h < -1.0) { tag = 'mud'; c = MUD_C; }
+    else if (Math.abs(cz) < 10) { tag = 'sand'; c = SAND_C; }
+    else { tag = 'grass'; c = GRASS_PALETTE[1]; }
+    const f = quadC(p[0],p[1],p[2],p[3], c, tag, null, [cx, h-5, cz]);
+    f.v = 0.9 + rand()*0.2;
+    f.x = cx;
+  }
+  for (let ix = 0; ix < 30; ix++) {
+    const x0 = -90 + ix*6, x1 = x0+6;
+    const f = mkFace([[x0,-0.9,-5.5],[x1,-0.9,-5.5],[x1,-0.9,5.5],[x0,-0.9,5.5]],
+      [64,130,180], [0,1,0], 'water', null, 0);
+    f.x = x0+3;
+  }
+}
+
+/* ---------- 道路 / 桥梁 / 路灯 ---------- */
+function roadSeg(x, z, alongX, t0) {
+  const g = addGroup(x, 0, z, t0);
+  const hw = 2.5, hl = 2;
+  const pt = (dx, dz) => {
+    const wx = alongX ? x+dx : x+dz, wz = alongX ? z+dz : z+dx;
+    return [wx, heightAt(wx, wz)+0.07, wz];
+  };
+  quadC(pt(-hl,-hw), pt(hl,-hw), pt(hl,hw), pt(-hl,hw), [74,78,84], 'road', g, [x,-5,z]);
+}
+function buildRoads() {
+  for (let x = -64; x < 64; x += 4) roadSeg(x+2, 20, true, 18 + Math.abs(x)*0.12);
+  for (let x = -52; x < 52; x += 4) roadSeg(x+2, -20, true, 85 + Math.abs(x)*0.12);
+  for (let z = -45; z < 45; z += 4) {
+    if (Math.abs(z+2) < 9) continue;
+    roadSeg(0, z+2, false, 95 + Math.abs(z)*0.12);
+  }
+}
+function buildBridge() {
+  const g = addGroup(0, 0, 0, 100);
+  const STONE = [154,149,138];
+  box(0, -0.1, 0, 5, 0.35, 18, STONE, 'road', g);           // 桥面
+  box(0, -1.8, -7, 5, 1.9, 1.2, STONE, null, g);            // 桥墩
+  box(0, -1.8, 7, 5, 1.9, 1.2, STONE, null, g);
+  const archY = z => -1.5 * Math.sqrt(Math.max(0, 1 - (z/7)*(z/7)));
+  for (const sx of [-2.5, 2.5]) {
+    for (let z0 = -7; z0 < 7; z0 += 2) {
+      const z1 = z0+2;
+      quadC([sx,-0.1,z0],[sx,-0.1,z1],[sx,archY(z1),z1],[sx,archY(z0),z0],
+        STONE, null, g, [0, 1, 0]);
+    }
+  }
+  for (let z0 = -7; z0 < 7; z0 += 2) {
+    const z1 = z0+2;
+    quadC([-2.5,archY(z0),z0],[2.5,archY(z0),z0],[2.5,archY(z1),z1],[-2.5,archY(z1),z1],
+      [130,126,118], null, g, [0, 1, 0]);
+  }
+  for (const sx of [-2.3, 2.3]) {
+    box(sx, 0.25, 0, 0.15, 0.8, 18, [138,133,124], null, g); // 栏杆
+    for (let z = -8; z <= 8; z += 4) box(sx, 0.25, z, 0.3, 1.0, 0.3, [138,133,124], null, g);
+  }
+}
+function buildLamp(x, z, t0) {
+  const g = addGroup(x, 0, z, t0);
+  box(x, 0, z, 0.16, 3.2, 0.16, [60,64,70], null, g);
+  box(x, 3.2, z, 0.45, 0.35, 0.45, [90,90,95], 'lamp', g);
+  lamps.push({ x, y: 3.6, z, g });
+}
+
+/* ---------- 建筑 ---------- */
+const WALLS = [[232,216,176],[223,201,160],[217,185,138],[230,224,212],[203,181,154],[226,205,170]];
+const ROOFS = [[169,79,61],[140,74,58],[90,107,125],[125,74,58],[148,85,63],[110,90,80]];
+function buildHouse(x, z, rot, t0) {
+  const g = addGroup(x, 0, z, t0);
+  const T = makeXform(x, z, rot);
+  const wallC = pick(WALLS), roofC = pick(ROOFS);
+  boxL(T, g, 0, 0, 0, 7, 3, 6, wallC, null);
+  triC(T([3.5,3,-3]),T([3.5,3,3]),T([3.5,5,0]), wallC, null, g, T([0,3,0]));
+  triC(T([-3.5,3,3]),T([-3.5,3,-3]),T([-3.5,5,0]), wallC, null, g, T([0,3,0]));
+  quadC(T([-3.9,3,3.4]),T([3.9,3,3.4]),T([3.9,5,0]),T([-3.9,5,0]), roofC, 'roof', g, T([0,3,0]));
+  quadC(T([3.9,3,-3.4]),T([-3.9,3,-3.4]),T([-3.9,5,0]),T([3.9,5,0]), roofC, 'roof', g, T([0,3,0]));
+  quadC(T([-0.6,0,3.06]),T([0.6,0,3.06]),T([0.6,2,3.06]),T([-0.6,2,3.06]), [90,58,38], null, g, T([0,1,0]), -0.3);
+  for (const wx of [-2, 2])
+    quadC(T([wx-0.55,1.2,3.06]),T([wx+0.55,1.2,3.06]),T([wx+0.55,2.2,3.06]),T([wx-0.55,2.2,3.06]), [130,165,190], 'window', g, T([0,1,0]), -0.3);
+  for (const sx of [-3.56, 3.56])
+    quadC(T([sx,1.2,-1]),T([sx,1.2,1]),T([sx,2.2,1]),T([sx,2.2,-1]), [130,165,190], 'window', g, T([0,1,0]), -0.3);
+  boxL(T, g, 1.8, 3.4, -1, 0.7, 2, 0.7, [150,90,70], null);
+  chimneys.push({ p: T([1.8, 5.7, -1]), g });
+  popItems.push({ t0, n: 4 });
+}
+function buildShop(x, z, rot, t0) {
+  const g = addGroup(x, 0, z, t0);
+  const T = makeXform(x, z, rot);
+  const wallC = pick(WALLS), signC = pick([[201,79,79],[70,110,170],[210,150,60],[90,150,110]]);
+  boxL(T, g, 0, 0, 0, 9, 4, 7, wallC, null);
+  quadC(T([-4.5,4,3.5]),T([4.5,4,3.5]),T([4.5,4,-3.5]),T([-4.5,4,-3.5]), [90,90,96], 'roof', g, T([0,3,0]));
+  quadC(T([-4.5,4,3.5]),T([4.5,4,3.5]),T([4.5,4.6,3.5]),T([-4.5,4.6,3.5]), wallC, null, g, T([0,4,0]));
+  quadC(T([4.5,4,-3.5]),T([-4.5,4,-3.5]),T([-4.5,4.6,-3.5]),T([4.5,4.6,-3.5]), wallC, null, g, T([0,4,0]));
+  quadC(T([4.5,4,3.5]),T([4.5,4,-3.5]),T([4.5,4.6,-3.5]),T([4.5,4.6,3.5]), wallC, null, g, T([0,4,0]));
+  quadC(T([-4.5,4,-3.5]),T([-4.5,4,3.5]),T([-4.5,4.6,3.5]),T([-4.5,4.6,-3.5]), wallC, null, g, T([0,4,0]));
+  quadC(T([-2.4,2.9,3.56]),T([2.4,2.9,3.56]),T([2.4,3.8,3.56]),T([-2.4,3.8,3.56]), signC, 'sign', g, T([0,3,0]), -0.3);
+  for (let i = 0; i < 7; i++) {
+    const x0 = -3.5+i, x1 = x0+1;
+    quadC(T([x0,2.6,3.5]),T([x1,2.6,3.5]),T([x1,2.15,4.7]),T([x0,2.15,4.7]), i%2 ? [230,230,230] : [200,70,70], null, g, T([0,2,0]));
+  }
+  quadC(T([-3.6,0.8,3.56]),T([-1,0.8,3.56]),T([-1,2.4,3.56]),T([-3.6,2.4,3.56]), [130,165,190], 'window', g, T([0,2,0]), -0.3);
+  quadC(T([1,0.8,3.56]),T([3.6,0.8,3.56]),T([3.6,2.4,3.56]),T([1,2.4,3.56]), [130,165,190], 'window', g, T([0,2,0]), -0.3);
+  quadC(T([-0.7,0,3.56]),T([0.7,0,3.56]),T([0.7,2.2,3.56]),T([-0.7,2.2,3.56]), [70,50,40], null, g, T([0,1,0]), -0.3);
+  popItems.push({ t0, n: 10 });
+}
+function buildTower(x, z, t0) {
+  const g = addGroup(x, 0, z, t0);
+  const T = makeXform(x, z, 0);
+  boxL(T, g, 0, 0, 0, 5, 9, 5, [214,205,185], null);
+  boxL(T, g, 0, 9, 0, 4, 3, 4, [224,216,196], null);
+  quadC(T([-1.1,9.4,2.06]),T([1.1,9.4,2.06]),T([1.1,11.6,2.06]),T([-1.1,11.6,2.06]), [240,238,225], 'clock', g, T([0,10,0]), -0.3);
+  quadC(T([1.1,9.4,-2.06]),T([-1.1,9.4,-2.06]),T([-1.1,11.6,-2.06]),T([1.1,11.6,-2.06]), [240,238,225], 'clock', g, T([0,10,0]), -0.3);
+  quadC(T([2.06,9.4,1.1]),T([2.06,9.4,-1.1]),T([2.06,11.6,-1.1]),T([2.06,11.6,1.1]), [240,238,225], 'clock', g, T([0,10,0]), -0.3);
+  quadC(T([-2.06,9.4,-1.1]),T([-2.06,9.4,1.1]),T([-2.06,11.6,1.1]),T([-2.06,11.6,-1.1]), [240,238,225], 'clock', g, T([0,10,0]), -0.3);
+  quadC(T([-0.08,10.5,2.1]),T([0.08,10.5,2.1]),T([0.08,11.3,2.1]),T([-0.08,11.3,2.1]), [40,40,45], null, g, T([0,10,0]), -0.4);
+  quadC(T([-0.05,10.5,2.1]),T([0.7,10.5,2.1]),T([0.7,10.62,2.1]),T([-0.05,10.62,2.1]), [40,40,45], null, g, T([0,10,0]), -0.4);
+  const b = 2.3;
+  triC(T([-b,12,b]),T([b,12,b]),T([0,15.5,0]), [120,70,60], 'roof', g, T([0,12,0]));
+  triC(T([b,12,-b]),T([-b,12,-b]),T([0,15.5,0]), [120,70,60], 'roof', g, T([0,12,0]));
+  triC(T([b,12,b]),T([b,12,-b]),T([0,15.5,0]), [120,70,60], 'roof', g, T([0,12,0]));
+  triC(T([-b,12,-b]),T([-b,12,b]),T([0,15.5,0]), [120,70,60], 'roof', g, T([0,12,0]));
+  popItems.push({ t0, n: 25 });
+}
+
+/* ---------- 树 ---------- */
+function pyramid(cx, by, cz, r, h, color, tag, g) {
+  const inside = [cx, by + h*0.3, cz];
+  const p = [[cx-r,by,cz-r],[cx+r,by,cz-r],[cx+r,by,cz+r],[cx-r,by,cz+r]];
+  const apex = [cx, by+h, cz];
+  for (let i = 0; i < 4; i++) triC(p[i], p[(i+1)%4], apex, color, tag, g, inside);
+}
+function octa(cx, cy, cz, rx, ry, tag, g) {
+  const inside = [cx, cy, cz];
+  const top = [cx, cy+ry, cz], bot = [cx, cy-ry, cz];
+  const eq = [[cx+rx,cy,cz],[cx,cy,cz+rx],[cx-rx,cy,cz],[cx,cy,cz-rx]];
+  for (let i = 0; i < 4; i++) {
+    triC(eq[i], eq[(i+1)%4], top, [0,0,0], tag, g, inside);
+    triC(eq[(i+1)%4], eq[i], bot, [0,0,0], tag, g, inside);
+  }
+}
+function buildTree(x, z, type, clearAt) {
+  const y = heightAt(x, z);
+  const g = addGroup(x, y, z, undefined, isFinite(clearAt) ? clearAt : undefined);
+  const s = 0.8 + rand()*0.5;
+  const tree = { type, bare: false, leafC: [80,140,60],
+    autumn: pick([[224,128,58],[217,164,65],[201,95,59],[229,185,79]]) };
+  trees.push(tree);
+  currentTree = tree;
+  box(x, y, z, 0.5*s, 1.8*s, 0.5*s, [107,79,53], 'trunk', g);
+  if (type === 'pine') {
+    for (let i = 0; i < 3; i++)
+      pyramid(x, y+(1.4+i*1.1)*s, z, (1.9-i*0.5)*s, 2*s, [47,107,63], 'leaf', g);
+  } else {
+    box(x, y+1.2*s, z, 1.6*s, 0.15, 0.15, [107,79,53], 'branch', g);
+    box(x, y+1.6*s, z, 0.15, 0.15, 1.6*s, [107,79,53], 'branch', g);
+    octa(x, y+3.1*s, z, 1.9*s, 1.7*s, 'leaf', g);
+    octa(x, y+4.4*s, z, 1.3*s, 1.2*s, 'leaf', g);
+  }
+  currentTree = null;
+}
+function nearPlot(x, z) {
+  for (const p of PLOTS) if (Math.hypot(x-p.x, z-p.z) < 8) return true;
+  return false;
+}
+function buildTrees() {
+  let count = 0;
+  for (let attempt = 0; attempt < 900 && count < 140; attempt++) {
+    const x = (rand()*2-1)*85, z = (rand()*2-1)*85;
+    const r = Math.hypot(x, z);
+    if (r < 12 || Math.abs(z) < 10) continue;
+    if (Math.abs(z-20) < 5 || Math.abs(z+20) < 5) continue;
+    if (Math.abs(x) < 5 && Math.abs(z) < 47) continue;
+    if (x > -52 && x < -24 && z > 32 && z < 52) continue; // 农场
+    if (nearPlot(x, z)) continue;
+    let clearAt = Infinity;
+    if (r < 20) clearAt = 12; else if (r < 32) clearAt = 40;
+    else if (r < 46) clearAt = 75; else if (r < 58) clearAt = 110;
+    const tr = rand();
+    buildTree(x, z, tr < 0.3 ? 'pine' : (tr < 0.85 ? 'decid' : 'blossom'), clearAt);
+    count++;
+  }
+}
+
+/* ---------- 农场 ---------- */
+function buildFarm() {
+  for (let r = 0; r < 6; r++) for (let i = 0; i < 5; i++) {
+    const x0 = -46 + i*4, z0 = 38 + r*2;
+    quadC([x0,0.05,z0],[x0+3.4,0.05,z0],[x0+3.4,0.05,z0+1.4],[x0,0.05,z0+1.4],
+      [122,98,72], 'soil', null, [x0+1.7,-5,z0+0.7]);
+    quadC([x0+0.3,0.35,z0+0.3],[x0+3.1,0.35,z0+0.3],[x0+3.1,0.35,z0+1.1],[x0+0.3,0.35,z0+1.1],
+      [134,169,74], 'crop', null, [x0+1.7,-5,z0+0.7]);
+  }
+}
+
+/* ---------- 布局与建设时间表 ---------- */
+const PLOTS = [];
+{
+  const xs = [-52,-40,-28,-16,16,28,40,52];
+  for (const x of xs) { PLOTS.push({x, z:27.5, rot:Math.PI}); PLOTS.push({x, z:12.5, rot:0}); }
+  for (const x of [-40,-28,-16,16,28,40]) { PLOTS.push({x, z:-27.5, rot:0}); PLOTS.push({x, z:-12.5, rot:Math.PI}); }
+}
+const SHOP_AT = { '-16,27.5':1, '16,12.5':1, '-16,-12.5':1, '28,-27.5':1 };
+const TOWER_AT = '16,27.5';
+function buildTown() {
+  const houses = PLOTS.filter(p => !SHOP_AT[p.x+','+p.z] && !(p.x+','+p.z === TOWER_AT));
+  houses.sort((a, b) => (Math.abs(a.x) + Math.abs(a.z)*0.3) - (Math.abs(b.x) + Math.abs(b.z)*0.3));
+  houses.forEach((p, i) => buildHouse(p.x, p.z, p.rot, 30 + i*4.5));
+  let si = 0;
+  for (const p of PLOTS) if (SHOP_AT[p.x+','+p.z]) buildShop(p.x, p.z, p.rot, 60 + (si++)*12);
+  for (const p of PLOTS) if (p.x+','+p.z === TOWER_AT) buildTower(p.x, p.z, 150);
+  for (const x of [-56,-40,-24,-8,8,24,40,56]) buildLamp(x, 22.8, 40 + Math.abs(x)*0.12);
+  for (const x of [-48,-32,-16,16,32,48]) buildLamp(x, 17.2, 44 + Math.abs(x)*0.12);
+  for (const x of [-40,-24,-8,8,24,40]) buildLamp(x, -22.8, 95 + Math.abs(x)*0.12);
+  for (const z of [-36,-28,28,36]) buildLamp(2.8, z, 105 + Math.abs(z)*0.12);
+}
+
+/* ---------- 动态对象：行人 / 小船 / 烟雾 ---------- */
+const PEOPLE_COLORS = [[200,80,70],[70,110,180],[90,150,90],[220,170,60],[150,90,160],[80,160,160]];
+const people = [];
+const paths = [
+  { axis:'x', fixed:18,  min:-60, max:60, tMin:45 },
+  { axis:'x', fixed:22,  min:-60, max:60, tMin:50 },
+  { axis:'x', fixed:-18, min:-48, max:48, tMin:100 },
+  { axis:'x', fixed:-22, min:-48, max:48, tMin:105 },
+  { axis:'z', fixed:1.8, min:-40, max:40, tMin:120 },
+  { axis:'z', fixed:-1.8, min:-40, max:40, tMin:125 },
+];
+function initPeople() {
+  for (let i = 0; i < 14; i++) {
+    const path = paths[i % paths.length];
+    people.push({ path, pos: path.min + rand()*(path.max-path.min),
+      dir: rand() < 0.5 ? -1 : 1, speed: 1.2 + rand()*1.2,
+      c: pick(PEOPLE_COLORS), tMin: path.tMin + rand()*10 });
+  }
+}
+const boat = { x: -80 };
+const puffs = [];
+let puffTimer = 0;
+
+function updateDynamic(dt) {
+  for (const p of people) {
+    p.pos += p.dir * p.speed * dt;
+    if (p.pos > p.path.max) { p.pos = p.path.max; p.dir = -1; }
+    if (p.pos < p.path.min) { p.pos = p.path.min; p.dir = 1; }
+  }
+  boat.x += dt * 3;
+  if (boat.x > 85) boat.x = -85;
+  puffTimer -= dt;
+  if (puffTimer <= 0) {
+    puffTimer = 0.5;
+    const avail = chimneys.filter(c => c.g.s > 0.9);
+    if (avail.length) {
+      const c = avail[(Math.random()*avail.length)|0];
+      puffs.push({ x:c.p[0], y:c.p[1], z:c.p[2], age:0 });
+    }
+  }
+  for (let i = puffs.length-1; i >= 0; i--) {
+    puffs[i].age += dt;
+    if (puffs[i].age > 5) puffs.splice(i, 1);
+  }
+  if (puffs.length > 60) puffs.splice(0, puffs.length-60);
+}
+function buildDynamicFaces() {
+  dynFaces.length = 0;
+  faceTarget = dynFaces;
+  for (const p of people) {
+    if (simTime < p.tMin) continue;
+    const onBridge = p.path.axis === 'z' && Math.abs(p.pos) < 9;
+    const y = onBridge ? 0.25 : 0.07;
+    const px = p.path.axis === 'x' ? p.pos : p.path.fixed;
+    const pz = p.path.axis === 'x' ? p.path.fixed : p.pos;
+    box(px, y, pz, 0.34, 0.35, 0.34, [50,50,60], null, null);
+    box(px, y+0.35, pz, 0.45, 0.65, 0.45, p.c, null, null);
+    box(px, y+1.0, pz, 0.32, 0.32, 0.32, [232,185,138], null, null);
+  }
+  const by = -0.85;
+  box(boat.x, by, 0, 2.4, 0.5, 1.2, [122,79,42], null, null);
+  box(boat.x, by+0.5, 0, 0.08, 2, 0.08, [90,70,50], null, null);
+  quadC([boat.x,by+2.4,0],[boat.x,by+0.6,0],[boat.x+1.1,by+0.6,0],[boat.x+1.1,by+2.4,0],
+    [235,235,225], null, null, [boat.x, by+1, -1]);
+  quadC([boat.x,by+2.4,0],[boat.x+1.1,by+2.4,0],[boat.x+1.1,by+0.6,0],[boat.x,by+0.6,0],
+    [235,235,225], null, null, [boat.x, by+1, 1]);
+  faceTarget = faces;
+}
+
+/* ---------- 环境：昼夜 / 四季 / 天气 ---------- */
+let simTime = 0, speed = 1;
+const DAY_LEN = 150, SEASON_LEN = 90;
+let day = 1, tod = 0.32, elev = 0, dayF = 1, nightF = 0, duskF = 0;
+let seasonW = [1,0,0,0];
+const weatherTargets = { cloud:0.15, rain:0, snow:0, fog:0 };
+const weatherCur = { cloud:0.15, rain:0, snow:0, fog:0 };
+let weatherName = 'clear', nextWeather = 30;
+const WEATHER_TEXT = { clear:['☀️','晴'], cloudy:['⛅','多云'], rain:['🌧️','雨'], fog:['🌫️','雾'], snow:['🌨️','雪'] };
+const SEASON_TEXT = [['🌸','春'],['🌿','夏'],['🍂','秋'],['❄️','冬']];
+
+function updateEnvironment(dt) {
+  const total = simTime / DAY_LEN + 0.32;
+  day = Math.floor(total) + 1;
+  tod = total % 1;
+  const a = (tod - 0.25) * Math.PI * 2;
+  elev = Math.sin(a);
+  dayF = smoothstep(-0.1, 0.25, elev);
+  nightF = 1 - smoothstep(-0.15, 0.15, elev);
+  duskF = smoothstep(-0.25, 0, elev) * (1 - smoothstep(0, 0.3, elev));
+  E.sunDir = norm([Math.cos(a)*0.9, Math.sin(a), 0.45]);
+  E.moonDir = [-E.sunDir[0], -E.sunDir[1], -E.sunDir[2]];
+  E.sunA = a;
+
+  const sp = simTime / SEASON_LEN;
+  const idx = ((sp|0) % 4 + 4) % 4;
+  const f = smoothstep(0.88, 1, sp % 1);
+  seasonW = [0,0,0,0];
+  seasonW[idx] = 1-f; seasonW[(idx+1)%4] = f;
+
+  if (simTime > nextWeather) {
+    nextWeather = simTime + 35 + Math.random()*45;
+    const winter = seasonW[3] > 0.5;
+    const r = Math.random();
+    let type;
+    if (r < 0.35) type = 'clear';
+    else if (r < 0.6) type = 'cloudy';
+    else if (r < 0.8) type = 'rain';
+    else if (r < 0.9) type = 'fog';
+    else type = winter ? 'snow' : 'rain';
+    if (type === 'snow' && !winter) type = 'rain';
+    weatherName = type;
+    weatherTargets.cloud = type==='clear' ? 0.15 : type==='cloudy' ? 0.8 : type==='rain' ? 0.9 : type==='fog' ? 0.4 : 0.7;
+    weatherTargets.rain = type==='rain' ? 1 : 0;
+    weatherTargets.snow = type==='snow' ? 1 : 0;
+    weatherTargets.fog = type==='fog' ? 1 : 0;
+  }
+  const k = clamp(dt*0.4, 0, 1);
+  for (const key in weatherCur) weatherCur[key] += (weatherTargets[key]-weatherCur[key])*k;
+
+  let s = 1;
+  for (const g of groups) {
+    s = 1;
+    if (g.t0 !== undefined) s *= smoothstep(g.t0, g.t0+1.2, simTime);
+    if (g.t1 !== undefined && isFinite(g.t1)) s *= 1 - smoothstep(g.t1, g.t1+1.5, simTime);
+    g.s = s;
+  }
+}
+
+const E = { sunDir:[0,1,0], moonDir:[0,-1,0], sunA:0 };
+
+/* ---------- 渲染 ---------- */
+const stars = [];
+for (let i = 0; i < 140; i++) stars.push({ x:rand(), y:rand()*0.7, p:rand()*6.28 });
+const clouds = [];
+for (let i = 0; i < 7; i++) clouds.push({ x:rand(), y:0.08+rand()*0.25, s:0.6+rand()*1.2, v:0.004+rand()*0.008 });
+const rainDrops = [], snowFlakes = [];
+for (let i = 0; i < 220; i++) rainDrops.push({ x:rand(), y:rand(), sp:0.8+rand()*0.5 });
+for (let i = 0; i < 160; i++) snowFlakes.push({ x:rand(), y:rand(), sp:0.05+rand()*0.08, p:rand()*6.28 });
+
+let grassC = [93,154,78], cropC = [106,154,58];
+let skyTop = [63,131,201], skyHor = [207,232,247];
+let lastDrawCount = 0;
+
+function computePalette() {
+  grassC = [0,0,0]; cropC = [0,0,0];
+  for (let i = 0; i < 4; i++) {
+    const w = seasonW[i];
+    grassC[0] += GRASS_PALETTE[i][0]*w; grassC[1] += GRASS_PALETTE[i][1]*w; grassC[2] += GRASS_PALETTE[i][2]*w;
+    cropC[0] += CROP_PALETTE[i][0]*w; cropC[1] += CROP_PALETTE[i][1]*w; cropC[2] += CROP_PALETTE[i][2]*w;
+  }
+  const w = weatherCur;
+  const grayAmt = Math.max(w.cloud*0.45, w.rain*0.75, w.snow*0.5, w.fog*0.65);
+  const nightTop = [5,9,20], nightHor = [16,26,51];
+  const duskTop = [44,62,103], duskHor = [242,153,74];
+  const dayTop = [63,131,201], dayHor = [207,232,247];
+  skyTop = lerpC(nightTop, duskTop, duskF); skyTop = lerpC(skyTop, dayTop, dayF);
+  skyHor = lerpC(nightHor, duskHor, duskF); skyHor = lerpC(skyHor, dayHor, dayF);
+  skyTop = lerpC(skyTop, lerpC([120,128,138],[74,82,94], w.rain), grayAmt);
+  skyHor = lerpC(skyHor, lerpC([158,166,176],[100,108,120], w.rain), grayAmt);
+
+  for (const t of trees) {
+    if (t.type === 'pine') {
+      const pal = [[47,107,63],[42,99,58],[52,110,70],[70,110,88]];
+      t.leafC = [0,0,0];
+      for (let i = 0; i < 4; i++) {
+        t.leafC[0] += pal[i][0]*seasonW[i]; t.leafC[1] += pal[i][1]*seasonW[i]; t.leafC[2] += pal[i][2]*seasonW[i];
+      }
+      t.leafC = lerpC(t.leafC, [235,240,245], seasonW[3]*0.5);
+      t.bare = false;
+    } else {
+      const spring = t.type === 'blossom' ? [244,182,194] : [134,201,92];
+      const summer = t.type === 'blossom' ? [90,158,69] : [76,143,58];
+      t.leafC = [0,0,0];
+      const pal = [spring, summer, t.autumn, [120,90,60]];
+      for (let i = 0; i < 4; i++) {
+        t.leafC[0] += pal[i][0]*seasonW[i]; t.leafC[1] += pal[i][1]*seasonW[i]; t.leafC[2] += pal[i][2]*seasonW[i];
+      }
+      t.bare = seasonW[3] > 0.5;
+    }
+  }
+}
+
+function drawSky() {
+  const grad = ctx.createLinearGradient(0, 0, 0, H);
+  grad.addColorStop(0, rgb(skyTop));
+  grad.addColorStop(0.75, rgb(skyHor));
+  grad.addColorStop(1, rgb(skyHor));
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, W, H);
+
+  const cloudAmt = Math.max(weatherCur.cloud*0.5, weatherCur.rain*0.8, weatherCur.snow*0.6, weatherCur.fog*0.5);
+  if (nightF > 0.05) {
+    for (const s of stars) {
+      const a = nightF * (0.4 + 0.6*Math.abs(Math.sin(simTime*2 + s.p))) * (1-cloudAmt);
+      if (a < 0.05) continue;
+      ctx.fillStyle = 'rgba(255,255,255,' + a.toFixed(3) + ')';
+      ctx.fillRect(s.x*W, s.y*H, 2, 2);
+    }
+  }
+  const a = E.sunA;
+  if (elev > -0.08) {
+    const sx = W*0.5 + Math.cos(a)*W*0.45, sy = H*0.62 - Math.sin(a)*H*0.5;
+    const glow = ctx.createRadialGradient(sx, sy, 0, sx, sy, 90);
+    glow.addColorStop(0, 'rgba(255,240,200,0.55)');
+    glow.addColorStop(1, 'rgba(255,240,200,0)');
+    ctx.fillStyle = glow;
+    ctx.fillRect(sx-90, sy-90, 180, 180);
+    ctx.fillStyle = rgb(lerpC([255,246,216],[255,150,80], duskF));
+    ctx.beginPath(); ctx.arc(sx, sy, 22, 0, 6.2832); ctx.fill();
+  }
+  if (elev < 0.08) {
+    const ma = a + Math.PI;
+    const sx = W*0.5 + Math.cos(ma)*W*0.45, sy = H*0.62 - Math.sin(ma)*H*0.5;
+    const glow = ctx.createRadialGradient(sx, sy, 0, sx, sy, 60);
+    glow.addColorStop(0, 'rgba(220,230,255,0.35)');
+    glow.addColorStop(1, 'rgba(220,230,255,0)');
+    ctx.fillStyle = glow;
+    ctx.fillRect(sx-60, sy-60, 120, 120);
+    ctx.fillStyle = '#e8ecf5';
+    ctx.beginPath(); ctx.arc(sx, sy, 15, 0, 6.2832); ctx.fill();
+  }
+  const cloudCol = lerpC(lerpC([255,255,255],[195,201,209], weatherCur.cloud), [107,114,128], weatherCur.rain);
+  const cloudAlpha = 0.25 + 0.6*Math.max(weatherCur.cloud, weatherCur.rain, weatherCur.snow);
+  for (const c of clouds) {
+    const cx = c.x*W, cy = c.y*H, s = c.s*60;
+    ctx.fillStyle = 'rgba(' + (cloudCol[0]|0) + ',' + (cloudCol[1]|0) + ',' + (cloudCol[2]|0) + ',' + cloudAlpha.toFixed(2) + ')';
+    ctx.beginPath();
+    ctx.ellipse(cx, cy, s*1.6, s*0.55, 0, 0, 6.2832);
+    ctx.ellipse(cx+s*0.8, cy-s*0.2, s, s*0.5, 0, 0, 6.2832);
+    ctx.ellipse(cx-s*0.9, cy+s*0.1, s*0.9, s*0.45, 0, 0, 6.2832);
+    ctx.fill();
+  }
+}
+
+function processFace(f, out) {
+  let s = 1;
+  if (f.g) { s = f.g.s; if (s <= 0.02) return; }
+  const tag = f.tag;
+  if (tag === 'leaf' && f.tr && f.tr.bare) return;
+  if (tag === 'branch' && f.tr && !f.tr.bare) return;
+
+  let fc = f.fc;
+  if (s !== 1) fc = [f.g.x+(fc[0]-f.g.x)*s, f.g.y+(fc[1]-f.g.y)*s, f.g.z+(fc[2]-f.g.z)*s];
+  if (dot(f.n, sub(eye, fc)) <= 0) return;
+
+  const sp = [];
+  let depth = 0;
+  for (const q of f.p) {
+    let p = q;
+    if (s !== 1) p = [f.g.x+(q[0]-f.g.x)*s, f.g.y+(q[1]-f.g.y)*s, f.g.z+(q[2]-f.g.z)*s];
+    const d = sub(p, eye);
+    const cz = dot(d, fwd);
+    if (cz < 1) return;
+    sp.push(W/2 + focal*dot(d, rgt)/cz, H/2 - focal*dot(d, upv)/cz);
+    depth += cz;
+  }
+  depth = depth/f.p.length + f.bias;
+
+  let base = f.c, bright = null;
+  const w3 = seasonW[3];
+  if (tag === 'grass') base = [grassC[0]*f.v, grassC[1]*f.v, grassC[2]*f.v];
+  else if (tag === 'sand') base = lerpC(SAND_C, SNOW_C, w3*0.7);
+  else if (tag === 'crop') base = cropC;
+  else if (tag === 'soil') base = lerpC(MUD_C, SNOW_C, w3*0.6);
+  else if (tag === 'roof') base = lerpC(f.c, SNOW_C, w3*0.85);
+  else if (tag === 'road') {
+    base = f.c;
+    const wet = 1 - 0.3*weatherCur.rain;
+    base = [base[0]*wet, base[1]*wet, base[2]*wet];
+    base = lerpC(base, [223,230,238], w3*0.75);
+  } else if (tag === 'water') {
+    base = lerpC([18,38,66], [64,130,180], dayF);
+    const shim = Math.sin(simTime*1.6 + f.x*0.35)*8;
+    base = [base[0]+shim, base[1]+shim, base[2]+shim];
+    base = lerpC(base, skyHor, 0.2);
+  } else if (tag === 'leaf' && f.tr) base = f.tr.leafC;
+  else if (tag === 'window') base = lerpC([130,165,190], [255,217,138], nightF);
+  else if (tag === 'lamp') base = lerpC([90,90,95], [255,223,154], nightF);
+
+  const L = elev > 0 ? E.sunDir : E.moonDir;
+  const ndl = Math.max(0, dot(f.n, L));
+  let amb = lerp(0.14, 0.42, dayF);
+  let ambTint = lerpC([0.5,0.6,0.85], [1,1,1], dayF);
+  ambTint = lerpC(ambTint, [1,0.7,0.5], duskF*0.6);
+  const diffI = elev > 0 ? 0.65*clamp(elev*1.5, 0, 1) : 0.22;
+  const lc = elev > 0 ? lerpC([1,0.55,0.3],[1,0.97,0.9], smoothstep(0, 0.3, elev)) : [0.55,0.65,0.9];
+  let br = amb + diffI*ndl;
+  if (tag === 'window' || tag === 'lamp' || tag === 'clock' || tag === 'sign')
+    br = lerp(br, tag === 'lamp' ? 1 : 0.95, nightF);
+  let col = [base[0]*(amb*ambTint[0] + diffI*ndl*lc[0]),
+             base[1]*(amb*ambTint[1] + diffI*ndl*lc[1]),
+             base[2]*(amb*ambTint[2] + diffI*ndl*lc[2])];
+  if (tag === 'window' || tag === 'lamp' || tag === 'clock' || tag === 'sign') {
+    const em = [base[0]*br, base[1]*br, base[2]*br];
+    const norm2 = [base[0]*(amb*ambTint[0]+diffI*ndl*lc[0]), base[1]*(amb*ambTint[1]+diffI*ndl*lc[1]), base[2]*(amb*ambTint[2]+diffI*ndl*lc[2])];
+    col = lerpC(norm2, em, nightF);
+  }
+  const fogD = 0.0015 + weatherCur.fog*0.025 + weatherCur.rain*0.003 + weatherCur.snow*0.002;
+  const fogF = 1 - Math.exp(-Math.max(0, depth-20)*fogD);
+  col = lerpC(col, skyHor, fogF);
+  out.push({ sp, depth, col: rgb(col) });
+}
+
+function drawFaces() {
+  const out = [];
+  for (const f of faces) processFace(f, out);
+  for (const f of dynFaces) processFace(f, out);
+  out.sort((a, b) => b.depth - a.depth);
+  lastDrawCount = out.length;
+  ctx.lineJoin = 'round';
+  for (const d of out) {
+    const sp = d.sp;
+    ctx.beginPath();
+    ctx.moveTo(sp[0], sp[1]);
+    for (let i = 2; i < sp.length; i += 2) ctx.lineTo(sp[i], sp[i+1]);
+    ctx.closePath();
+    ctx.fillStyle = d.col;
+    ctx.fill();
+    ctx.strokeStyle = d.col;
+    ctx.lineWidth = 1;
+    ctx.stroke();
+  }
+}
+
+function project(p) {
+  const d = sub(p, eye);
+  const cz = dot(d, fwd);
+  if (cz < 1) return null;
+  return { x: W/2 + focal*dot(d, rgt)/cz, y: H/2 - focal*dot(d, upv)/cz, cz };
+}
+function drawOverlays() {
+  if (nightF > 0.05) {
+    for (const l of lamps) {
+      if (l.g.s < 0.9) continue;
+      const pr = project([l.x, l.y, l.z]);
+      if (!pr) continue;
+      const r = clamp(1.6*focal/pr.cz, 8, 90);
+      const g = ctx.createRadialGradient(pr.x, pr.y, 0, pr.x, pr.y, r);
+      g.addColorStop(0, 'rgba(255,200,110,' + (0.4*nightF).toFixed(3) + ')');
+      g.addColorStop(1, 'rgba(255,200,110,0)');
+      ctx.fillStyle = g;
+      ctx.fillRect(pr.x-r, pr.y-r, r*2, r*2);
+    }
+  }
+  for (const p of puffs) {
+    const pr = project([p.x, p.y + p.age*0.8, p.z + p.age*0.3]);
+    if (!pr) continue;
+    const r = clamp((0.4 + p.age*0.25)*focal/pr.cz, 2, 60);
+    const a = 0.25*(1 - p.age/5);
+    const g = ctx.createRadialGradient(pr.x, pr.y, 0, pr.x, pr.y, r);
+    g.addColorStop(0, 'rgba(210,210,210,' + a.toFixed(3) + ')');
+    g.addColorStop(1, 'rgba(210,210,210,0)');
+    ctx.fillStyle = g;
+    ctx.fillRect(pr.x-r, pr.y-r, r*2, r*2);
+  }
+  const w = weatherCur;
+  if (w.rain > 0.05) {
+    const n = (w.rain*220)|0;
+    ctx.strokeStyle = 'rgba(170,190,210,0.5)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    for (let i = 0; i < n; i++) {
+      const d = rainDrops[i];
+      const x = d.x*W, y = d.y*H;
+      ctx.moveTo(x, y);
+      ctx.lineTo(x-6, y+18);
+    }
+    ctx.stroke();
+  }
+  if (w.snow > 0.05) {
+    const n = (w.snow*160)|0;
+    ctx.fillStyle = 'rgba(255,255,255,0.85)';
+    for (let i = 0; i < n; i++) {
+      const f = snowFlakes[i];
+      ctx.beginPath();
+      ctx.arc(f.x*W, f.y*H, 1.5 + f.sp*15, 0, 6.2832);
+      ctx.fill();
+    }
+  }
+  if (w.fog > 0.05) {
+    ctx.fillStyle = 'rgba(170,178,188,' + (w.fog*0.12).toFixed(3) + ')';
+    ctx.fillRect(0, 0, W, H);
+  }
+}
+
+function updateParticles(dt) {
+  for (const d of rainDrops) {
+    d.y += d.sp*dt*1.4;
+    d.x -= dt*0.05;
+    if (d.y > 1) { d.y = -0.05; d.x = Math.random(); }
+    if (d.x < 0) d.x = 1;
+  }
+  for (const f of snowFlakes) {
+    f.y += f.sp*dt;
+    f.x += Math.sin(simTime + f.p)*dt*0.02;
+    if (f.y > 1) { f.y = -0.05; f.x = Math.random(); }
+    if (f.x < 0) f.x = 1; if (f.x > 1) f.x = 0;
+  }
+  for (const c of clouds) {
+    c.x += c.v*dt*(1 + weatherCur.rain*2);
+    if (c.x > 1.3) c.x = -0.3;
+  }
+}
+
+/* ---------- UI ---------- */
+const elClock = document.getElementById('clock');
+const elEnv = document.getElementById('env');
+const elPop = document.getElementById('pop');
+let uiTimer = 0;
+function updateUI(dt) {
+  uiTimer -= dt;
+  if (uiTimer > 0) return;
+  uiTimer = 0.25;
+  const hh = String(Math.floor(tod*24)).padStart(2, '0');
+  const mm = String(Math.floor((tod*24 % 1)*60)).padStart(2, '0');
+  elClock.innerHTML = '<b>第 ' + day + ' 天</b> · ' + hh + ':' + mm;
+  const si = seasonW.indexOf(Math.max(...seasonW));
+  const wt = WEATHER_TEXT[weatherName] || WEATHER_TEXT.clear;
+  elEnv.textContent = SEASON_TEXT[si][0] + ' ' + SEASON_TEXT[si][1] + ' · ' + wt[0] + ' ' + wt[1];
+  let pop = 0;
+  for (const p of popItems) if (simTime >= p.t0 + 1) pop += p.n;
+  elPop.textContent = '👥 人口 ' + pop;
+}
+document.querySelectorAll('#speed button').forEach(btn => {
+  btn.addEventListener('click', () => {
+    speed = +btn.dataset.s;
+    document.querySelectorAll('#speed button').forEach(b => b.classList.toggle('active', b === btn));
+  });
+});
+
+/* ---------- 主循环 ---------- */
+function frame(now) {
+  const dt = clamp((now - frame.last)/1000, 0, 0.05);
+  frame.last = now;
+  simTime += dt*speed;
+  updateCamera(dt);
+  updateEnvironment(dt);
+  updateDynamic(dt);
+  updateParticles(dt);
+  computePalette();
+  buildDynamicFaces();
+  drawSky();
+  drawFaces();
+  drawOverlays();
+  updateUI(dt);
+  requestAnimationFrame(frame);
+}
+frame.last = performance.now();
+
+/* ---------- 世界生成 ---------- */
+buildTerrain();
+buildRoads();
+buildBridge();
+buildTown();
+buildTrees();
+buildFarm();
+initPeople();
+
+window.__town = {
+  setTime(t) { simTime = t; },
+  step(dt) { simTime += dt*speed; updateEnvironment(dt); updateDynamic(dt); updateParticles(dt); },
+  stats() { return { faces: faces.length, draw: lastDrawCount, day, weatherName, pop: elPop.textContent }; }
+};
+
+requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
